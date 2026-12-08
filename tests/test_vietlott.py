@@ -1,7 +1,9 @@
 import sys
+import sqlite3
 from pathlib import Path
 
 import openpyxl
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -14,6 +16,48 @@ from vietlott import (
     render_results_html,
 )
 import repair_workbook
+
+
+def test_update_sqlite_history_backfills_internal_and_recent_gaps(tmp_path, monkeypatch):
+    db_path = tmp_path / "vietlott.db"
+    sample = {
+        "date": "02/12/2026",
+        "weekday": "Wednesday",
+        "nums": [4, 15, 29, 36, 39, 40],
+        "jackpot": 28624521500,
+        "winners": 0,
+    }
+
+    def draw(number):
+        return dict(sample, draw_id=f"#{number:05d}")
+
+    save_result_to_sqlite(db_path, draw(2))
+    fetched = []
+
+    def fetch(number):
+        fetched.append(number)
+        if number == 3:
+            raise RuntimeError("upstream failure")
+        return draw(number)
+
+    def stored_ids():
+        with sqlite3.connect(db_path) as connection:
+            return connection.execute("SELECT draw_id FROM results ORDER BY draw_id").fetchall()
+
+    monkeypatch.setattr(vietlott, "fetch_official_mega645_draw", fetch)
+    with pytest.raises(RuntimeError, match="upstream failure"):
+        vietlott.update_sqlite_history(db_path, draw(4))
+    assert stored_ids() == [("#00002",)]
+    assert fetched == [1, 3]
+
+    fetched.clear()
+    monkeypatch.setattr(vietlott, "fetch_official_mega645_draw", lambda number: draw(number))
+    vietlott.update_sqlite_history(db_path, draw(4))
+    assert stored_ids() == [(f"#{number:05d}",) for number in range(1, 5)]
+
+    monkeypatch.setattr(vietlott, "fetch_official_mega645_draw", fetch)
+    vietlott.update_sqlite_history(db_path, draw(4))
+    assert fetched == []
 
 
 def test_parse_mega645_html():

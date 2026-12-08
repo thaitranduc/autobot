@@ -35,7 +35,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests openpyxl
 
-      - name: Run bot script
+      - name: Fetch latest draw and backfill missing draws
         run: |
           python vietlott.py
         # A blocked or changed upstream source must fail the run instead of

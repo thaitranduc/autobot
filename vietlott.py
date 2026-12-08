@@ -1,5 +1,6 @@
 import datetime
 import html as html_lib
+import json
 import re
 import sqlite3
 import sys
@@ -595,6 +596,67 @@ def save_result_to_sqlite(db_path, draw_data):
     return True
 
 
+def fetch_missing_mega645_draws(draw_numbers):
+    """Fetch the requested IDs, using the public archive to locate Minh Ngoc fallbacks."""
+    records = []
+    archive = None
+    for number in draw_numbers:
+        try:
+            record = fetch_official_mega645_draw(number)
+        except (requests.RequestException, ValueError) as error:
+            print(f"Vietlott draw #{number:05d} unavailable: {error}")
+            if archive is None:
+                response = requests.get(
+                    "https://raw.githubusercontent.com/vietvudanh/vietlott-data/main/data/power645.jsonl",
+                    timeout=30,
+                )
+                response.raise_for_status()
+                archive = {
+                    row["id"]: row
+                    for row in map(json.loads, filter(str.strip, response.text.splitlines()))
+                }
+
+            archived = archive.get(f"{number:05d}")
+            if archived is None:
+                raise RuntimeError(f"No fallback record for draw #{number:05d}.") from error
+            draw_date = datetime.date.fromisoformat(archived["date"])
+            response = requests.get(
+                "https://www.minhngoc.net.vn/ket-qua-xo-so/dien-toan-vietlott/"
+                f"mega-6x45/{draw_date:%d-%m-%Y}.html",
+                timeout=30,
+            )
+            response.raise_for_status()
+            record = parse_minhngoc_mega645_html(response.text)
+            if not record or (
+                record["draw_id"], record["date"], record["nums"]
+            ) != (f"#{number:05d}", f"{draw_date:%d/%m/%Y}", sorted(archived["result"])):
+                raise RuntimeError(f"Fallback sources disagree about draw #{number:05d}.") from error
+            print(f"Verified draw #{number:05d} against Minh Ngoc and the public archive.")
+        records.append(record)
+    return records
+
+
+def update_sqlite_history(db_path, latest):
+    """Fill gaps in the stored history before saving the latest result."""
+    latest_number = draw_id_to_number(latest["draw_id"])
+    if latest_number <= 0:
+        raise ValueError(f"Invalid latest draw ID: {latest['draw_id']!r}.")
+
+    init_sqlite_db(db_path)
+    with sqlite3.connect(db_path) as connection:
+        stored = {
+            draw_id_to_number(draw_id)
+            for (draw_id,) in connection.execute("SELECT draw_id FROM results")
+        }
+    newest_number = max(stored | {latest_number})
+    missing = sorted(set(range(1, newest_number + 1)) - stored - {latest_number})
+    if missing:
+        print(f"Fetching {len(missing)} missing Mega 6/45 draw(s).")
+    for record in fetch_missing_mega645_draws(missing):
+        save_result_to_sqlite(db_path, record)
+    save_result_to_sqlite(db_path, latest)
+
+
 def backfill_sqlite_history(db_path="vietlott.db", date_from="20-07-2016", date_to=None):
     """Fetch historical draws and store them in SQLite; existing records are updated."""
     if date_to is None:
@@ -995,8 +1057,7 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     result = fetch_latest_vietlott_mega645()
+    update_sqlite_history("vietlott.db", result)
     append_to_excel("Vietlott_Mega_645_Full_Results.xlsx", result)
-    init_sqlite_db("vietlott.db")
-    save_result_to_sqlite("vietlott.db", result)
     with open("results.html", "w", encoding="utf-8") as file:
         file.write(render_results_html("vietlott.db", limit=20))
